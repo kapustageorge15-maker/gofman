@@ -75,7 +75,7 @@ def require(ok,msg):
     if not ok:raise ValueError(msg)
 class Room:
     def __init__(self,code,name,settings=None):
-        self.code=code;self.players=[];self.host=None;self.dealer=-1;self.hand=0;self.street='waiting';self.board=[];self.deck=[];self.turn=None;self.pending=set();self.acted=set();self.target=0;self.minraise=20;self.logs=[];self.winners=[];self.result='';self.name=name;self.deadline=None;self.runout_at=None;self.password_hash=None;self.password_salt=secrets.token_hex(16)
+        self.code=code;self.players=[];self.host=None;self.dealer=-1;self.hand=0;self.street='waiting';self.board=[];self.deck=[];self.turn=None;self.turn_serial=0;self.preactions={};self.pending=set();self.acted=set();self.target=0;self.minraise=20;self.logs=[];self.winners=[];self.result='';self.name=name;self.deadline=None;self.runout_at=None;self.password_hash=None;self.password_salt=secrets.token_hex(16)
         opts=settings if isinstance(settings,dict) else {}
         self.stack=integer(opts.get('stack'),200,100000,1000);self.bb=integer(opts.get('bb'),2,min(10000,self.stack//10),20);self.sb=max(1,self.bb//2)
         self.turn_time=integer(opts.get('turnTime'),15,90,35);self.rebuy_limit=integer(opts.get('rebuyLimit'),0,5,2);self.capacity=integer(opts.get('capacity'),2,9,9)
@@ -162,7 +162,7 @@ class Room:
         require(automatic or p['id']==self.host,'Только создатель комнаты может начать раздачу.');require(self.street in ('waiting','done'),'Раздача уже идёт.')
         self.cleanup()
         active={i for i,p in enumerate(self.players) if p in self.eligible()};require(len(active)>=2,'Нужно минимум два игрока с фишками.')
-        self.update_blinds(len(active));self.started=True;self.auto_at=None;self.last_pot=0;self.returns=[];self.pots=[];self.showdown={};self.hand+=1;self.runout_at=None;self.street='preflop';self.board=[];self.deck=fresh_deck();self.winners=[];self.result='';self.acted=set();self.minraise=self.bb
+        self.preactions.clear();self.update_blinds(len(active));self.started=True;self.auto_at=None;self.last_pot=0;self.returns=[];self.pots=[];self.showdown={};self.hand+=1;self.runout_at=None;self.street='preflop';self.board=[];self.deck=fresh_deck();self.winners=[];self.result='';self.acted=set();self.minraise=self.bb
         self.dealer=self.nextidx(self.dealer,active)
         for i,p in enumerate(self.players):p.update(cards=[],bet=0,total=0,fold=i not in active,inhand=i in active,action='',timebank=30)
         order=[];j=self.dealer
@@ -179,10 +179,10 @@ class Room:
         if len(able)<=1:
             self.pending={i for i in able if self.players[i]['bet']<min(self.target,max((self.players[j]['bet'] for j in live if j!=i),default=0))}
         if self.pending:
-            self.turn=self.nextidx(after,self.pending);self.deadline=time.monotonic()+self.turn_time;return
+            self.turn=self.nextidx(after,self.pending);self.turn_serial+=1;self.deadline=time.monotonic()+self.turn_time;self.execute_preaction();return
         if len(able)<=1:
             self.refund_uncalled()
-            self.turn=None;self.deadline=None;self.runout_at=time.monotonic()+self.runout_delay()
+            self.preactions.clear();self.turn=None;self.deadline=None;self.runout_at=time.monotonic()+self.runout_delay()
             self.log('Олл-ин • вскрытие карт');return
         if self.street=='river':self.finish(True);return
         self.next_street()
@@ -198,10 +198,36 @@ class Room:
             self.log(f"{p['name']}: возврат неуравненной ставки {extra}")
         self.target=max((p['bet'] for p in self.players),default=0)
     def next_street(self):
+        self.preactions.clear()
         self.refund_uncalled()
         self.street={'preflop':'flop','flop':'turn','turn':'river'}[self.street];self.deck.pop();self.board.extend(self.deck.pop() for _ in range(3 if self.street=='flop' else 1));self.target=0;self.minraise=self.bb;self.acted=set()
         for p in self.players:p['bet']=0;p['action']=''
         self.log({'flop':'Флоп','turn':'Тёрн','river':'Ривер'}[self.street]+' • '+ ' '.join(self.board))
+    def set_preaction(self,p,mode,hand,street,target):
+        require(hand==self.hand and street==self.street,'Раунд торговли уже сменился.')
+        if mode=='cancel':
+            self.preactions.pop(p['id'],None);return
+        require(mode in ('check','fold','checkfold','call','checkcall','bet'),'Неизвестное преддействие.')
+        i=self.players.index(p)
+        require(self.street not in ('waiting','done') and self.runout_at is None and i in self.able() and i!=self.turn,'Преддействие недоступно — проверьте текущий ход.')
+        require(type(target) is int and target==self.target,'Ставка изменилась. Выберите действие заново.')
+        need=min(p['chips'],max(0,self.target-p['bet']))
+        if mode in ('call','checkcall'):require(need>0,'Ставки для колла пока нет.')
+        if mode=='bet':require(self.target==0 and i not in self.acted and p['chips']>=self.minraise,'Бет сейчас недоступен.')
+        self.preactions[p['id']]=dict(mode=mode,hand=hand,street=street,target=target,call=need,bet=self.minraise)
+    def execute_preaction(self):
+        if self.turn is None:return
+        p=self.players[self.turn];q=self.preactions.pop(p['id'],None)
+        if not q or q['hand']!=self.hand or q['street']!=self.street or p.get('left') or p.get('away'):return
+        mode=q['mode'];need=max(0,self.target-p['bet']);act=None;amount=0
+        if mode=='fold':act='fold'
+        elif mode=='check' and need==0:act='check'
+        elif mode=='checkfold':act='check' if need==0 else 'fold'
+        elif mode=='checkcall' and need==0:act='check'
+        elif mode in ('call','checkcall') and need>0 and self.target==q['target'] and min(p['chips'],need)==q['call']:act='call'
+        elif mode=='bet' and self.target==0 and self.turn not in self.acted and len(self.able())>1 and self.minraise==q['bet'] and p['chips']>=q['bet']:
+            act='raise';amount=q['bet']
+        if act:self.act(p,act,amount)
     def act(self,p,action,amount):
         i=self.players.index(p);require(self.turn==i and self.street not in ('waiting','done'),'Сейчас не ваш ход.')
         need=max(0,self.target-p['bet']);old=self.target
@@ -219,8 +245,9 @@ class Room:
                 if increase>=self.minraise:self.minraise=increase;self.acted=set()
                 self.pending |= {j for j in self.able() if j!=i and self.players[j]['bet']<goal};p['action']=('Олл-ин ' if p['chips']==0 else 'Рейз до ')+str(goal)
         else:raise ValueError('Неизвестное действие.')
-        self.acted.add(i);self.pending.discard(i);self.log(p['name']+': '+p['action']);self.advance(i)
+        self.preactions.pop(p['id'],None);self.acted.add(i);self.pending.discard(i);self.log(p['name']+': '+p['action']);self.advance(i)
     def finish(self,show):
+        self.preactions.clear()
         self.refund_uncalled()
         live=self.live();require(bool(live),'Нет участников для выплаты.')
         scores={i:best(self.players[i]['cards']+self.board) for i in live} if show else {}
@@ -266,7 +293,7 @@ class Room:
         require(type(amount) is int and 1<=amount<=1000,'Максимум 1000 фишек за докуп.')
         p['rebuy']+=1;p['chips']+=amount;self.log(p['name']+' докупил '+str(amount)+' игровых фишек');self.schedule()
     def leave(self,p):
-        i=self.players.index(p);p['left']=True;self.log(p['name']+' покинул стол')
+        i=self.players.index(p);self.preactions.pop(p['id'],None);p['left']=True;self.log(p['name']+' покинул стол')
         if p['id']==self.host:self.host=next((q['id'] for q in self.players if not q.get('left')),None)
         if self.runout_at is None and self.street not in ('waiting','done') and i in self.live():
             if p['chips']>0:
@@ -281,7 +308,7 @@ class Room:
             for w in self.winners:
                 q=next((x for x in self.players if x['id']==w['id']),None)
                 if q and len(q['cards']+self.board)>=5:winning_cards[q['id']]=winning_five(self.board,q['cards'])
-        return dict(version='8.0',tablePhoto=self.table_photo_version,blindLevel=self.blind_level,blindHandsLeft=max(0,self.orbit_size-self.orbit_hands),runoutSeconds=max(0,self.runout_at-time.monotonic()) if self.runout_at is not None else None,runoutDuration=self.runout_delay() if self.runout_at is not None else None,pots=self.pots,showdown=self.showdown,returns=self.returns,winningCards=winning_cards,madeCards={i:made_cards(cards) for i,cards in winning_cards.items()},auto=self.auto,nextSeconds=max(0,self.auto_at-time.monotonic()) if self.auto_at is not None else None,settings=dict(stack=self.stack,bb=self.bb,sb=self.sb,turnTime=self.turn_time,rebuyLimit=self.rebuy_limit,rebuyAmount=1000,capacity=self.capacity,blindGrowth=self.blind_growth),chat=self.chat,history=self.history,runout=self.runout_at is not None,combo=combo(p['cards']+self.board) if p['cards'] and not p['fold'] else '',seconds=max(0,self.deadline-time.monotonic()) if self.deadline is not None else None,code=self.code,name=self.name,host=self.host,me=p['id'],hand=self.hand,street=self.street,board=self.board,pot=self.last_pot if self.street=='done' else sum(q['total'] for q in self.players),target=self.target,turn=self.players[self.turn]['id'] if self.turn is not None else None,dealer=self.players[self.dealer]['id'] if self.dealer>=0 else None,players=[{k:v for k,v in q.items() if k not in ('token','cards','seen','last_chat','last_reaction')}|{'cards':q['cards'] if q is p or (reveal and q['inhand'] and not q['fold']) or (self.street=='done' and q.get('shown')==self.hand) else ['??']*len(q['cards'])} for q in self.players],logs=self.logs,winners=self.winners,result=self.result,legal=dict(turn=turn,call=need,minraise=self.target+self.minraise,maxraise=p['bet']+p['chips'],raiseok=turn and i not in self.acted and len(self.able())>1 and p['bet']+p['chips']>self.target,allin=turn and (p['bet']+p['chips']<=self.target or i not in self.acted and len(self.able())>1)))
+        return dict(version='9.1',turnSerial=self.turn_serial,preaction=self.preactions.get(p['id']),tablePhoto=self.table_photo_version,blindLevel=self.blind_level,blindHandsLeft=max(0,self.orbit_size-self.orbit_hands),runoutSeconds=max(0,self.runout_at-time.monotonic()) if self.runout_at is not None else None,runoutDuration=self.runout_delay() if self.runout_at is not None else None,pots=self.pots,showdown=self.showdown,returns=self.returns,winningCards=winning_cards,madeCards={i:made_cards(cards) for i,cards in winning_cards.items()},auto=self.auto,nextSeconds=max(0,self.auto_at-time.monotonic()) if self.auto_at is not None else None,settings=dict(stack=self.stack,bb=self.bb,sb=self.sb,turnTime=self.turn_time,rebuyLimit=self.rebuy_limit,rebuyAmount=1000,capacity=self.capacity,blindGrowth=self.blind_growth),chat=self.chat,history=self.history,runout=self.runout_at is not None,combo=combo(p['cards']+self.board) if p['cards'] and not p['fold'] else '',seconds=max(0,self.deadline-time.monotonic()) if self.deadline is not None else None,code=self.code,name=self.name,host=self.host,me=p['id'],hand=self.hand,street=self.street,board=self.board,pot=self.last_pot if self.street=='done' else sum(q['total'] for q in self.players),target=self.target,turn=self.players[self.turn]['id'] if self.turn is not None else None,dealer=self.players[self.dealer]['id'] if self.dealer>=0 else None,players=[{k:v for k,v in q.items() if k not in ('token','cards','seen','last_chat','last_reaction')}|{'cards':q['cards'] if q is p or (reveal and q['inhand'] and not q['fold']) or (self.street=='done' and q.get('shown')==self.hand) else ['??']*len(q['cards'])} for q in self.players],logs=self.logs,winners=self.winners,result=self.result,legal=dict(turn=turn,call=need,minraise=self.target+self.minraise,maxraise=p['bet']+p['chips'],raiseok=turn and i not in self.acted and len(self.able())>1 and p['bet']+p['chips']>self.target,allin=turn and (p['bet']+p['chips']<=self.target or i not in self.acted and len(self.able())>1)))
 def audio_path(path):
     if not re.fullmatch(r'/(?:radio-(?:midnight|velvet|neon|sunset)|cover-[a-zA-Z0-9_-]{1,80})\.mp3',path):return None
     target=ROOT/path[1:]
@@ -340,7 +367,7 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path=='/radio-playlist.json':
             self.send((ROOT/'radio-playlist.json').read_bytes())
         elif u.path=='/api/version':
-            self.send({'version':'8.0'})
+            self.send({'version':'9.1'})
         elif u.path=='/radio.js':
             self.send((ROOT/'radio.js').read_bytes(),typ='text/javascript; charset=utf-8')
         elif u.path in ('/','/index.html','/style.css','/app.js'):
@@ -363,7 +390,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send({'ok':True});return
                 if self.path=='/api/start':r.start(p)
                 elif self.path=='/api/act':
-                    require(a.get('hand',r.hand)==r.hand,'Раздача уже сменилась.');r.act(p,a.get('action'),a.get('amount',0))
+                    require(a.get('hand')==r.hand and a.get('turnSerial')==r.turn_serial,'Ход уже сменился.');r.act(p,a.get('action'),a.get('amount',0))
+                elif self.path=='/api/preaction':r.set_preaction(p,a.get('mode'),a.get('hand'),a.get('street'),a.get('target'))
                 elif self.path=='/api/auto':
                     require(p['id']==r.host,'Только хозяин стола.');r.auto=bool(a.get('enabled'));r.schedule()
                 elif self.path=='/api/timebank':
