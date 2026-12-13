@@ -1,0 +1,6 @@
+Decks: 100,000; unique valid cards in every deck: yes
+First dealt card: min=1819, max=2005, expected=1923.08; chi-square=55.006, df=51
+All 52 positions: chi-square min=32.360, max=77.410, df=51 each
+Pocket pair: 5,945/100,000 = 5.9450%; theoretical 5.8824%
+Pocket aces: 424/100,000 = 0.4240%; theoretical 0.4525%
+Statistical checks cannot prove fairness; server implementation uses secrets.SystemRandom (OS CSPRNG).
